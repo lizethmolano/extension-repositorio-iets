@@ -6,6 +6,8 @@
 (function () {
     "use strict";
 
+    const API_BASE = "https://back-repositorioiets.onrender.com/api";
+
     // Configurar PDF.js worker para extensión Chrome MV3
     // Los workers de chrome-extension:// son bloqueados por CSP del sitio externo,
     // por eso usamos chrome.runtime.getURL para obtener la URL accesible del worker
@@ -251,6 +253,13 @@
             return true;
         }
 
+        // 6. Exclusión de términos de bases de datos, metodológicos e institucionales no-persona
+        if (norm.includes("cochrane") || norm.includes("pubmed") || norm.includes("embase") || 
+            norm.includes("scielo") || norm.includes("costos beneficios") || norm.includes("fuentes de financiacion") ||
+            norm.includes("fuente de financiacion") || norm.includes("conflictos de interes")) {
+            return true;
+        }
+
         return false;
     }
 
@@ -379,6 +388,86 @@
         return null;
     }
 
+
+    function normalizarClaveNombre(nombre) {
+        if (!nombre || typeof nombre !== 'string') return '';
+        return nombre
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function deduplicarAutores(lista) {
+        if (!lista || !Array.isArray(lista)) return [];
+        const limpios = [];
+        for (let a of lista) {
+            if (!a || typeof a !== 'string') continue;
+            let s = a.trim().replace(/[.,;:]+$/, '').trim();
+            if (s && !esAutorExcluido(s)) limpios.push(s);
+        }
+        // Ordenar por longitud descendente para evaluar primero los nombres más completos
+        limpios.sort((a, b) => b.length - a.length);
+        const resultado = [];
+        const resultadoNorm = [];
+
+        for (let nom of limpios) {
+            const norm = normalizarClaveNombre(nom);
+            if (!norm) continue;
+            const palabras = norm.split(' ').filter(w => w.length > 2);
+            let esRepetido = false;
+            for (let yaNorm of resultadoNorm) {
+                if (yaNorm === norm) {
+                    esRepetido = true;
+                    break;
+                }
+                const yaPalabras = yaNorm.split(' ').filter(w => w.length > 2);
+                if (palabras.length >= 2 && palabras.every(p => yaPalabras.includes(p))) {
+                    esRepetido = true;
+                    break;
+                }
+            }
+            if (!esRepetido) {
+                resultado.push(nom);
+                resultadoNorm.push(norm);
+            }
+        }
+        return resultado;
+    }
+
+    function deduplicarContactos(contactosList) {
+        if (!contactosList || !Array.isArray(contactosList)) return [];
+        const limpios = contactosList.filter(c => c && c.name && !esAutorExcluido(c.name));
+        limpios.sort((a, b) => (b.name ? b.name.length : 0) - (a.name ? a.name.length : 0));
+        const resultado = [];
+        const resultadoNorm = [];
+
+        for (let c of limpios) {
+            const norm = normalizarClaveNombre(c.name);
+            if (!norm) continue;
+            const palabras = norm.split(' ').filter(w => w.length > 2);
+            let esRepetido = false;
+            for (let yaNorm of resultadoNorm) {
+                if (yaNorm === norm) {
+                    esRepetido = true;
+                    break;
+                }
+                const yaPalabras = yaNorm.split(' ').filter(w => w.length > 2);
+                if (palabras.length >= 2 && palabras.every(p => yaPalabras.includes(p))) {
+                    esRepetido = true;
+                    break;
+                }
+            }
+            if (!esRepetido) {
+                resultado.push(c);
+                resultadoNorm.push(norm);
+            }
+        }
+        return resultado;
+    }
+
     function esNombrePersona(str) {
         const item = parsearLineaAutor(str);
         return item ? item.name : null;
@@ -392,12 +481,28 @@
 
         function agregarAutor(nom, rol) {
             if (!nom || esAutorExcluido(nom)) return;
-            const normKey = nom.toLowerCase().trim();
-            if (!nombresVistos.has(normKey)) {
-                nombresVistos.add(normKey);
-                autores.push(nom);
-                contactos.push({ name: nom, role: rol || "Autor principal", email: "" });
+            const nomLimpio = nom.trim().replace(/[.,;:]+$/, "");
+            const norm = normalizarClaveNombre(nomLimpio);
+            if (!norm) return;
+
+            const palabras = norm.split(" ").filter(w => w.length > 2);
+            for (let i = 0; i < autores.length; i++) {
+                const yaNorm = normalizarClaveNombre(autores[i]);
+                if (yaNorm === norm) return;
+                const yaPalabras = yaNorm.split(" ").filter(w => w.length > 2);
+                if (palabras.length >= 2 && palabras.every(p => yaPalabras.includes(p))) {
+                    return; // Descartar la versión corta redundante
+                }
+                if (yaPalabras.length >= 2 && yaPalabras.every(p => palabras.includes(p))) {
+                    // Reemplazar la versión corta con la versión oficial más completa
+                    autores[i] = nomLimpio;
+                    contactos[i] = { name: nomLimpio, role: rol || contactos[i].role || "Autor principal", email: "" };
+                    return;
+                }
             }
+
+            autores.push(nomLimpio);
+            contactos.push({ name: nomLimpio, role: rol || "Autor principal", email: "" });
         }
 
         // ──────────────────────────────────────────────────────────────────────
@@ -417,7 +522,7 @@
                     for (let j = i + 1; j < Math.min(i + 45, lineas.length); j++) {
                         const sigLinea = lineas[j];
                         // Detener la lectura si comienza otra sección mayor
-                        if (/^\s*(?:Fuerza\s+ampliada|Colaboradores|Revisores|Agradecimientos|Derechos\s+de\s+autor|Confidencialidad|Fuente\s+de\s+financiación|ISBN|Contenido|Tabla\s+de|Resumen|Introducción|Metodología|Anexo)\b/i.test(sigLinea)) {
+                        if (/^\s*(?:Fuerza\s+ampliada|Colaboradores|Revisores|Agradecimientos|Derechos\s+de\s+autor|Confidencialidad|Fuentes?\s+de\s+financiaci[oó]n|Financiaci[oó]n|Declaraci[oó]n|Conflictos?\s+de\s+inter[eé]s|ISBN|Contenido|Tabla\s+de|Resumen|Introducción|Metodología|Anexo)\b/i.test(sigLinea)) {
                             llegoFin = true;
                             break;
                         }
@@ -431,7 +536,7 @@
                     if (!llegoFin && paginas[num + 1]) {
                         const sigLineas = paginas[num + 1].split(/\r?\n/).map(l => l.trim()).filter(Boolean);
                         for (const sig of sigLineas) {
-                            if (/^\s*(?:Fuerza\s+ampliada|Colaboradores|Revisores|Agradecimientos|Derechos\s+de\s+autor|Confidencialidad|Fuente\s+de\s+financiación|ISBN|Contenido|Tabla\s+de|Resumen|Introducción|Metodología|Anexo)\b/i.test(sig)) {
+                            if (/^\s*(?:Fuerza\s+ampliada|Colaboradores|Revisores|Agradecimientos|Derechos\s+de\s+autor|Confidencialidad|Fuentes?\s+de\s+financiaci[oó]n|Financiaci[oó]n|Declaraci[oó]n|Conflictos?\s+de\s+inter[eé]s|ISBN|Contenido|Tabla\s+de|Resumen|Introducción|Metodología|Anexo)\b/i.test(sig)) {
                                 break;
                             }
                             const item = parsearLineaAutor(sig);
@@ -510,6 +615,13 @@
         }
 
         if (autores.length > 0) return { autores, contactos };
+
+        // Filtrar y deduplicar exhaustivamente antes de retornar
+        const autoresFinales = deduplicarAutores(autores);
+        const contactosFinales = deduplicarContactos(contactos);
+        if (autoresFinales.length > 0) {
+            return { autores: autoresFinales, contactos: contactosFinales };
+        }
 
         // Fallback institucional solo si no existe absolutamente ningún autor físico
         return {
@@ -1283,7 +1395,7 @@ ${textoCompletoDoc}
 
             const autoresInp = document.querySelector("input[placeholder*='Escriba un nombre']") ||
                                document.querySelector("input[placeholder*='presione Enter']");
-            const autoresFiltradosFinales = (autores || []).filter(a => !esAutorExcluido(a));
+            const autoresFiltradosFinales = deduplicarAutores(autores);
             if (autoresInp && autoresFiltradosFinales.length > 0) {
                 await addReactTags(autoresInp, autoresFiltradosFinales);
             }
@@ -1417,7 +1529,7 @@ ${textoCompletoDoc}
 
             // 17. Contacto Autores
             const h3Contacto = Array.from(document.querySelectorAll("h3")).find(h => h.innerText && h.innerText.includes("Contacto Autores"));
-            const contactosFiltradosFinales = (contactos || []).filter(c => c && c.name && !esAutorExcluido(c.name));
+            const contactosFiltradosFinales = deduplicarContactos(contactos);
             if (h3Contacto && contactosFiltradosFinales.length > 0) {
                 const cardHeader = h3Contacto.closest("div") ? h3Contacto.closest("div").parentElement : null;
                 const btnAddContact = cardHeader ? cardHeader.querySelector("button") : null;
@@ -1690,23 +1802,53 @@ ${textoCompletoDoc}
         }
     }
 
-    function resolverAuthToken() {
-        let token = sessionStorage.getItem("temp_token") || "";
-        if (!token) {
-            try {
-                for (let i = 0; i < localStorage.length; i++) {
-                    const k = localStorage.key(i);
-                    if (k && k.startsWith("firebase:authUser:")) {
-                        const parsed = JSON.parse(localStorage.getItem(k));
-                        if (parsed && parsed.stsTokenManager && parsed.stsTokenManager.accessToken) {
-                            token = parsed.stsTokenManager.accessToken;
-                            break;
+    async function resolverAuthToken(forceRefresh = false) {
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith("firebase:authUser:")) {
+                    const parsed = JSON.parse(localStorage.getItem(k));
+                    if (parsed && parsed.stsTokenManager) {
+                        const { accessToken, refreshToken, expirationTime } = parsed.stsTokenManager;
+                        const apiKey = parsed.apiKey || "AIzaSyAE5gtT5m893XAMe5Uac_PVHGppiE3ABXM";
+
+                        // Si el token aún es válido por al menos 2 minutos y no se fuerza renovación
+                        if (!forceRefresh && accessToken && expirationTime && (expirationTime - Date.now() > 120000)) {
+                            return accessToken;
                         }
+
+                        // Si expiró o se fuerza renovación (p. ej. tras HTTP 401)
+                        if (refreshToken) {
+                            console.log("[Auth] 🔄 Renovando token Firebase con securetoken API...");
+                            try {
+                                const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${apiKey}`, {
+                                    method: "POST",
+                                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                                    body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshToken)}`
+                                });
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    const nuevoToken = data.id_token || data.access_token;
+                                    if (nuevoToken) {
+                                        parsed.stsTokenManager.accessToken = nuevoToken;
+                                        parsed.stsTokenManager.expirationTime = Date.now() + (parseInt(data.expires_in || "3600", 10) * 1000);
+                                        localStorage.setItem(k, JSON.stringify(parsed));
+                                        sessionStorage.setItem("temp_token", nuevoToken);
+                                        console.log("[Auth] ✅ Token renovado exitosamente!");
+                                        return nuevoToken;
+                                    }
+                                }
+                            } catch (errRefresh) {
+                                console.warn("[Auth] No se pudo refrescar token automáticamente:", errRefresh);
+                            }
+                        }
+                        return accessToken;
                     }
                 }
-            } catch (e) {}
-        }
-        return token;
+            }
+        } catch (e) {}
+
+        return sessionStorage.getItem("temp_token") || "";
     }
 
     function inyectarPanelSaneamientoMasivo() {
@@ -1861,9 +2003,10 @@ ${textoCompletoDoc}
             if (panel.style.display === "none" || !panel.style.display) {
                 panel.style.display = "flex";
                 // Inicializar datos y token
-                const token = resolverAuthToken();
                 const tokenInp = panel.querySelector("#iets-token-input");
                 const tokenStatus = panel.querySelector("#iets-token-status");
+                tokenStatus.textContent = "Verificando token...";
+                const token = await resolverAuthToken();
                 if (token) {
                     tokenInp.value = token;
                     tokenStatus.textContent = "✅ Sesión activa detectada (Token cargado)";
@@ -1876,14 +2019,19 @@ ${textoCompletoDoc}
                 const m = await obtenerManifest();
                 const summaryEl = panel.querySelector("#iets-manifest-summary");
                 if (m) {
+                    const st = m.summary || m.stats || {};
+                    const keepList = Array.isArray(m) ? m : (m.keepPatches || []);
+                    const keepLen = keepList.length;
+                    const trashLen = m.trashCandidates ? m.trashCandidates.length : 0;
+                    const manualLen = m.manualPdfNeeded ? m.manualPdfNeeded.length : 0;
                     summaryEl.innerHTML = `
-                        <strong>Manifiesto v${m.version} cargado exitosamente:</strong><br>
-                        • Total documentos: <strong>${m.stats.totalDocuments}</strong><br>
-                        • Para estandarizar (Keep): <strong>${m.stats.keepCount}</strong><br>
-                        • Para eliminar (Trash): <strong>${m.stats.trashCount}</strong><br>
-                        • Requieren PDF manual: <strong>${m.stats.manualPdfCount}</strong>
+                        <strong>Manifiesto v${m.version || "3.0"} cargado exitosamente:</strong><br>
+                        • Total documentos: <strong>${st.totalDocuments || keepLen}</strong><br>
+                        • Para estandarizar (Keep): <strong>${st.keepCount || keepLen}</strong><br>
+                        • Para eliminar (Trash): <strong>${st.trashCount || trashLen}</strong><br>
+                        • Requieren PDF manual: <strong>${st.manualPdfCount || manualLen}</strong>
                     `;
-                    appendLog(`Manifiesto v${m.version} cargado: ${m.stats.keepCount} Keep, ${m.stats.trashCount} Trash.`, "#34D399");
+                    appendLog(`Manifiesto v${m.version || "3.0"} cargado: ${st.keepCount || keepLen} Keep, ${st.trashCount || trashLen} Trash.`, "#34D399");
                 } else {
                     summaryEl.textContent = "❌ Error al cargar patch_manifest.json de la extensión.";
                     appendLog("Error al cargar patch_manifest.json", "#F87171");
@@ -1897,15 +2045,21 @@ ${textoCompletoDoc}
             panel.style.display = "none";
         });
 
-        const API_BASE = "https://back-repositorioiets.onrender.com/api";
-
-        function getEffectiveToken() {
-            return panel.querySelector("#iets-token-input").value.trim() || resolverAuthToken();
+        async function getEffectiveToken(forceRefresh = false) {
+            const inp = panel.querySelector("#iets-token-input");
+            if (inp && inp.value.trim() && !forceRefresh) {
+                return inp.value.trim();
+            }
+            const t = await resolverAuthToken(forceRefresh);
+            if (inp && t) {
+                inp.value = t;
+            }
+            return t;
         }
 
-        // Helper para headers
-        function authHeaders() {
-            const t = getEffectiveToken();
+        // Helper para headers con auto-renovación
+        async function authHeaders(forceRefresh = false) {
+            const t = await getEffectiveToken(forceRefresh);
             return {
                 "Authorization": `Bearer ${t}`,
                 "Content-Type": "application/json"
@@ -1915,7 +2069,7 @@ ${textoCompletoDoc}
         // Paso 0: Descargar Backup JSON & Preflight
         panel.querySelector("#iets-btn-paso0").addEventListener("click", async () => {
             appendLog("Iniciando Paso 0: Exportación de Backup y Preflight...", "#60A5FA");
-            const token = getEffectiveToken();
+            const token = await getEffectiveToken();
             if (!token) {
                 alert("Por favor ingresa un Bearer Token válido antes de continuar.");
                 return;
@@ -1964,7 +2118,7 @@ ${textoCompletoDoc}
             try {
                 const res = await fetch(`${API_BASE}/settings`, {
                     method: "POST",
-                    headers: authHeaders(),
+                    headers: await authHeaders(),
                     body: JSON.stringify(m.settingsPatch)
                 });
                 if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
@@ -1974,52 +2128,89 @@ ${textoCompletoDoc}
             }
         });
 
-        // Paso 2: Estandarizar 303 Documentos
-        panel.querySelector("#iets-btn-paso2").addEventListener("click", async () => {
+        // Función ejecutora masiva optimizada (disponible en botón y consola global)
+        async function ejecutarSaneamientoMasivo() {
             const m = await obtenerManifest();
-            if (!m || !m.keepPatches) return;
-            const patches = m.keepPatches;
-
-            if (!confirm(`¿Iniciar la estandarización masiva de ${patches.length} documentos en el repositorio institucional?`)) {
+            const patches = Array.isArray(m) ? m : (m && m.keepPatches ? m.keepPatches : null);
+            if (!patches || patches.length === 0) {
+                appendLog("❌ No se encontró patch_manifest.json", "#F87171");
                 return;
             }
 
-            appendLog(`Iniciando Paso 2: Estandarización de ${patches.length} documentos...`, "#60A5FA");
+            appendLog(`🚀 Iniciando saneamiento de ${patches.length} documentos (concurrencia x3)...`, "#60A5FA");
             const progWrap = panel.querySelector("#iets-progress-wrap");
             const progBar = panel.querySelector("#iets-progress-bar");
-            progWrap.style.display = "block";
-            progBar.style.width = "0%";
+            if (progWrap) progWrap.style.display = "block";
+            if (progBar) progBar.style.width = "0%";
 
             let successCount = 0;
             let errorCount = 0;
+            let completed = 0;
 
-            for (let i = 0; i < patches.length; i++) {
-                const p = patches[i];
-                try {
-                    const res = await fetch(`${API_BASE}/documents/${p.id}`, {
-                        method: "PATCH",
-                        headers: authHeaders(),
-                        body: JSON.stringify(p)
-                    });
-                    if (res.ok) {
-                        successCount++;
-                    } else {
-                        errorCount++;
-                        appendLog(`⚠️ Doc ${p.id} falló HTTP ${res.status}`, "#FBBF24");
+            // Procesar con concurrencia controlada (pool de 3 simultáneos)
+            const CONCURRENCY = 3;
+            let queueIndex = 0;
+
+            async function worker() {
+                while (queueIndex < patches.length) {
+                    const currentIndex = queueIndex++;
+                    const p = patches[currentIndex];
+                    if (!p || !p.id) continue;
+
+                    // Deduplicación exhaustiva antes del PATCH
+                    if (p.authors && Array.isArray(p.authors)) {
+                        p.authors = deduplicarAutores(p.authors);
                     }
-                } catch (e) {
-                    errorCount++;
-                    appendLog(`❌ Error enviando doc ${p.id}: ${e.message}`, "#F87171");
-                }
+                    if (p.authorContacts && Array.isArray(p.authorContacts)) {
+                        p.authorContacts = deduplicarContactos(p.authorContacts);
+                    }
 
-                const pct = Math.round(((i + 1) / patches.length) * 100);
-                progBar.style.width = `${pct}%`;
+                    try {
+                        let res = await fetch(`${API_BASE}/documents/${p.id}`, {
+                            method: "PATCH",
+                            headers: await authHeaders(),
+                            body: JSON.stringify(p)
+                        });
 
-                if ((i + 1) % 25 === 0 || i === patches.length - 1) {
-                    appendLog(`Progreso: ${i + 1}/${patches.length} (${pct}%) • Éxitos: ${successCount}, Errores: ${errorCount}`, "#94A3B8");
+                        // Reintento automático si responde 401 (Token expirado)
+                        if (res.status === 401) {
+                            appendLog(`🔄 Doc ${p.id} dio 401. Renovando sesión y reintentando...`, "#FBBF24");
+                            const freshHeaders = await authHeaders(true); // forzar refresh
+                            res = await fetch(`${API_BASE}/documents/${p.id}`, {
+                                method: "PATCH",
+                                headers: freshHeaders,
+                                body: JSON.stringify(p)
+                            });
+                        }
+
+                        if (res.ok) {
+                            successCount++;
+                        } else {
+                            errorCount++;
+                            appendLog(`⚠️ Doc ${p.id} falló HTTP ${res.status}`, "#FBBF24");
+                        }
+                    } catch (e) {
+                        errorCount++;
+                        appendLog(`❌ Error enviando doc ${p.id}: ${e.message}`, "#F87171");
+                    }
+
+                    completed++;
+                    const pct = Math.round((completed / patches.length) * 100);
+                    if (progBar) progBar.style.width = `${pct}%`;
+
+                    if (completed % 10 === 0 || completed === patches.length) {
+                        const shortTitle = (p.title || "").slice(0, 35);
+                        appendLog(`[${completed}/${patches.length}] (${pct}%) Éxitos: ${successCount} | Último: ${p.id} - ${shortTitle}...`, "#94A3B8");
+                    }
+                    await new Promise(r => setTimeout(r, 40));
                 }
-                await new Promise(r => setTimeout(r, 60)); // pequeño respiro para evitar rate limit
             }
+
+            const workers = [];
+            for (let w = 0; w < CONCURRENCY; w++) {
+                workers.push(worker());
+            }
+            await Promise.all(workers);
 
             // Limpiar caché de sesión de la aplicación web
             try {
@@ -2027,7 +2218,20 @@ ${textoCompletoDoc}
                 sessionStorage.removeItem("admin_deleted_docs_cache");
             } catch (e) {}
 
-            appendLog(`🏁 Paso 2 completado: ${successCount} actualizados, ${errorCount} errores. Caché limpiado.`, "#34D399");
+            appendLog(`🏁 Saneamiento completado: ${successCount} actualizados en el servidor, ${errorCount} errores. Caché limpiado.`, "#34D399");
+        }
+
+        // Exponer globalmente en window para ejecución directa desde consola F12
+        window.ejecutarSaneamientoIETS = ejecutarSaneamientoMasivo;
+
+        // Paso 2: Estandarizar Documentos desde botón de interfaz
+        panel.querySelector("#iets-btn-paso2").addEventListener("click", async () => {
+            const m = await obtenerManifest();
+            if (!m || !m.keepPatches) return;
+            if (!confirm(`¿Iniciar la estandarización y saneamiento de ${m.keepPatches.length} documentos directamente en el servidor institucional?`)) {
+                return;
+            }
+            await ejecutarSaneamientoMasivo();
         });
 
         // Paso 3: Depurar 53 Registros Duplicados / Demos
@@ -2049,7 +2253,7 @@ ${textoCompletoDoc}
                 try {
                     const res = await fetch(`${API_BASE}/documents/${t.id}`, {
                         method: "DELETE",
-                        headers: authHeaders()
+                        headers: await authHeaders()
                     });
                     if (res.ok) {
                         delCount++;
@@ -2109,6 +2313,166 @@ ${textoCompletoDoc}
         }
     }
 
-    setInterval(monitorearRutaAdmin, 1500);
+    // Monitorear y asistir en la vista pública de documentos (/documento/:id)
+    async function monitorearRutaDocumento() {
+        if (!window.location.pathname.startsWith("/documento/")) return;
+        const match = window.location.pathname.match(/\/documento\/([0-9a-zA-Z_-]+)/);
+        if (!match) return;
+        const docId = match[1];
+
+        const m = await obtenerManifest();
+        const patches = Array.isArray(m) ? m : (m && m.keepPatches ? m.keepPatches : []);
+        const patch = patches.find(x => String(x.id) === String(docId));
+        if (!patch || !patch.authors || patch.authors.length === 0) return;
+
+        // Reemplazar visualmente 'Cochrane Pubmed' de forma continua contra renders asíncronos de React
+        const listaAutoresStr = patch.authors.join(", ");
+        const els = document.querySelectorAll("span, p, div, li, h3, h4");
+        for (const el of els) {
+            if (el.children.length === 0 && el.textContent && el.textContent.includes("Cochrane Pubmed")) {
+                el.textContent = el.textContent.replace(/Cochrane Pubmed/g, listaAutoresStr);
+            }
+        }
+
+        if (document.getElementById(`iets-doc-banner-${docId}`)) return;
+
+        // Auto-guardado en segundo plano en el servidor si hay sesión activa
+        if (!window[`__iets_auto_patched_${docId}`]) {
+            const token = await resolverAuthToken();
+            if (token) {
+                window[`__iets_auto_patched_${docId}`] = true;
+                console.log(`[IETS] 🚀 Auto-guardando autores en backend para doc ${docId}...`);
+                fetch(`${API_BASE}/documents/${docId}`, {
+                    method: "PATCH",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Authorization": `Bearer ${token}`
+                    },
+                    body: JSON.stringify(patch)
+                }).then(res => {
+                    if (res.ok) {
+                        console.log(`[IETS] ✅ ¡Doc ${docId} guardado con éxito en el servidor!`);
+                        const msg = document.querySelector("#iets-patch-msg");
+                        if (msg) msg.innerHTML = "✅ <strong style='color:#16A34A'>¡Autores guardados automáticamente en el servidor!</strong>";
+                        const btn = document.querySelector("#iets-btn-patch-single");
+                        if (btn) {
+                            btn.textContent = "✅ Guardado en Servidor";
+                            btn.style.background = "#16A34A";
+                        }
+                    }
+                }).catch(err => console.error("[IETS] Error en auto-patch:", err));
+            }
+        }
+
+        // Crear widget flotante informativo y de corrección
+        const card = document.createElement("div");
+        card.id = `iets-doc-banner-${docId}`;
+        card.style.cssText = `
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            z-index: 999999;
+            background: #ffffff;
+            border: 2px solid #0284C7;
+            border-radius: 12px;
+            padding: 16px;
+            max-width: 440px;
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.2);
+            font-family: system-ui, -apple-system, sans-serif;
+            font-size: 13px;
+            color: #1E293B;
+            animation: fadeIn 0.3s ease-out;
+        `;
+
+        card.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 8px;">
+                <span style="font-weight: 700; color: #0284C7; font-size: 14px;">🛡️ IETS Metadatos Oficiales</span>
+                <button id="iets-close-banner" style="background:none; border:none; cursor:pointer; color:#94A3B8; font-size:16px;">&times;</button>
+            </div>
+            <div style="font-weight: 600; margin-bottom: 6px; color:#0F172A;">Autores Oficiales Verificados (${patch.authors.length}):</div>
+            <ul style="margin: 0 0 12px 18px; padding: 0; line-height: 1.4; color: #334155;">
+                ${patch.authors.map(a => `<li style="font-weight:${a.includes('Adriana') ? '700; color:#0369A1' : 'normal'}">${a}</li>`).join('')}
+            </ul>
+            <button id="iets-btn-patch-single" style="
+                width: 100%;
+                background: linear-gradient(135deg, #0284C7 0%, #0369A1 100%);
+                color: #ffffff;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 12px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: opacity 0.2s;
+            ">⚡ Guardar Autores Oficiales en Base de Datos</button>
+            <div id="iets-patch-msg" style="margin-top: 6px; font-size: 11px; color: #64748B;"></div>
+        `;
+
+        document.body.appendChild(card);
+
+        card.querySelector("#iets-close-banner").addEventListener("click", () => card.remove());
+
+        card.querySelector("#iets-btn-patch-single").addEventListener("click", async () => {
+            const btn = card.querySelector("#iets-btn-patch-single");
+            const msg = card.querySelector("#iets-patch-msg");
+            btn.disabled = true;
+            btn.textContent = "⏳ Guardando en el servidor...";
+            msg.textContent = "";
+
+            let token = await resolverAuthToken();
+            if (!token) {
+                btn.disabled = false;
+                btn.textContent = "⚡ Guardar Autores Oficiales en Base de Datos";
+                msg.innerHTML = "⚠️ <strong style='color:#DC2626'>Sesión requerida:</strong> Inicia sesión en <a href='/admin' target='_blank' style='color:#0284C7; text-decoration:underline;'>/admin</a> para autorizar la actualización en la base de datos.";
+                return;
+            }
+
+            try {
+                let res = await fetch(`${API_BASE}/documents/${docId}`, {
+                    method: "PATCH",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Authorization": `Bearer ${token}`
+                    },
+                    body: JSON.stringify(patch)
+                });
+
+                // Si retorna 401 (token expirado), renovar con forceRefresh y reintentar
+                if (res.status === 401) {
+                    console.warn(`[IETS] 401 en doc ${docId}. Renovando token...`);
+                    token = await resolverAuthToken(true);
+                    if (token) {
+                        res = await fetch(`${API_BASE}/documents/${docId}`, {
+                            method: "PATCH",
+                            headers: {
+                                "Content-Type": "application/json",
+                                "Authorization": `Bearer ${token}`
+                            },
+                            body: JSON.stringify(patch)
+                        });
+                    }
+                }
+
+                if (res.ok) {
+                    msg.innerHTML = "✅ <strong style='color:#16A34A'>¡Autores guardados exitosamente en la base de datos!</strong> Recargando página...";
+                    setTimeout(() => window.location.reload(), 1500);
+                } else {
+                    btn.disabled = false;
+                    btn.textContent = "⚡ Reintentar";
+                    msg.innerHTML = `❌ Error del servidor: HTTP ${res.status} (${res.statusText})`;
+                }
+            } catch (err) {
+                btn.disabled = false;
+                btn.textContent = "⚡ Reintentar";
+                msg.innerHTML = `❌ Error de conexión: ${err.message}`;
+            }
+        });
+    }
+
+    setInterval(() => {
+        monitorearRutaAdmin();
+        monitorearRutaDocumento();
+    }, 1500);
+
     monitorearRutaAdmin();
+    monitorearRutaDocumento();
 })();
